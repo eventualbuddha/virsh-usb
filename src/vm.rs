@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use console::style;
-use inquire::Select;
+use inquire::{Confirm, Select};
 use directories::ProjectDirs;
 use std::fs;
 use std::path::PathBuf;
@@ -21,8 +21,20 @@ pub fn attach_device(vm_name: &str, vendor_id: &str, product_id: &str) -> Result
 
     // Check if device is already attached
     if is_device_attached(vm_name, vendor_id, product_id)? {
-        println!("Device is already attached to {}", vm_name);
-        return Ok(());
+        let reattach = Confirm::new(&format!(
+            "Device is already attached to {}, reattach it?",
+            vm_name
+        ))
+        .with_default(true)
+        .prompt()
+        .context("Failed to confirm device reattachment")?;
+
+        if !reattach {
+            println!("Device is already attached to {}, skipping reattachment.", vm_name);
+            return Ok(());
+        }
+
+        detach_device(vm_name, vendor_id, product_id)?;
     }
 
     // Find the device and get its name
@@ -123,6 +135,7 @@ pub fn detach_device(vm_name: &str, vendor_id: &str, product_id: &str) -> Result
 
     Ok(())
 }
+
 
 pub fn show_status(vm_name: &str, vendor_id: &str, product_id: &str) -> Result<()> {
     // Check VM status

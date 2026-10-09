@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use std::process::Command;
-use crate::vm::{attach_device, detach_device, show_status, select_vm, save_last_vm};
+use crate::vm::{attach_device, reattach_device, detach_device, show_status, select_vm, save_last_vm};
 use crate::usb::{select_usb_device, find_device_by_name};
 
 /// CLI tool to manage USB device attachment to virsh VMs
