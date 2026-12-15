@@ -1,7 +1,10 @@
+mod hid_profile;
+
 use anyhow::{Context, Result, anyhow};
 use clap::{CommandFactory, Parser, Subcommand};
 use console::style;
 use directories::ProjectDirs;
+use hid_profile::HidProfile;
 use inquire::Select;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -22,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 struct Cli {
     /// Name of the virsh VM (if not provided, will prompt interactively)
     // Global so it is accepted after the subcommand too (`attach --vm x`).
-    // `hid type` declares its own --vm/--device; clap does not propagate a
+    // `hid type`/`hid scan` declare their own --vm/--device; clap does not propagate a
     // global into a subcommand that already defines the same option.
     #[arg(long, global = true)]
     vm: Option<String>,
@@ -62,6 +65,8 @@ enum Commands {
         vid: String,
         #[arg(long)]
         pid: String,
+        #[arg(long, value_enum, default_value_t = HidProfile::Raw)]
+        profile: HidProfile,
         #[arg(long)]
         socket_path: String,
         #[arg(long)]
@@ -115,12 +120,15 @@ enum HidCommands {
     Create {
         /// Name for the HID device
         name: String,
-        /// USB Vendor ID (e.g., 0x0c2e)
+        /// What the device emulates
+        #[arg(long, value_enum, default_value_t = HidProfile::Raw)]
+        profile: HidProfile,
+        /// USB Vendor ID (e.g., 0x0c2e); required for raw, defaults to 0c2e for hid-pos
         #[arg(long)]
-        vid: String,
-        /// USB Product ID (e.g., 0x0b61)
+        vid: Option<String>,
+        /// USB Product ID (e.g., 0x0b61); required for raw, defaults to 10d3 for hid-pos
         #[arg(long)]
-        pid: String,
+        pid: Option<String>,
     },
     /// List all virtual USB HID devices
     List,
@@ -129,7 +137,7 @@ enum HidCommands {
         /// Name of the HID device to delete
         name: String,
     },
-    /// Type a string into the VM via the HID device
+    /// Send text to the VM via a raw HID device
     Type {
         /// String to type
         text: String,
@@ -142,6 +150,20 @@ enum HidCommands {
         /// Do not append Enter after typing
         #[arg(long)]
         no_enter: bool,
+    },
+    /// Send a barcode scan to the VM via a hid-pos device (raw devices get the bytes as-is)
+    Scan {
+        /// Barcode payload
+        data: String,
+        /// Name of the VM (if not provided, will prompt interactively)
+        #[arg(long)]
+        vm: Option<String>,
+        /// Name of the HID device (if not provided, will prompt interactively)
+        #[arg(long)]
+        device: Option<String>,
+        /// AIM symbology identifier sent with the scan
+        #[arg(long, default_value = "]Q1")]
+        aim: String,
     },
 }
 
@@ -172,6 +194,8 @@ struct HidDevice {
     name: String,
     vid: String,
     pid: String,
+    #[serde(default)]
+    profile: HidProfile,
 }
 
 // ============================================================
@@ -228,19 +252,21 @@ impl std::fmt::Display for DeviceChoice {
                 if *is_attached {
                     write!(
                         f,
-                        "[HID]     {} ({}:{}) {}",
+                        "[HID]     {} ({}:{}, {}) {}",
                         style(&device.name).cyan(),
                         device.vid,
                         device.pid,
+                        device.profile,
                         style("[attached]").green()
                     )
                 } else {
                     write!(
                         f,
-                        "[HID]     {} ({}:{})",
+                        "[HID]     {} ({}:{}, {})",
                         style(&device.name).cyan(),
                         device.vid,
-                        device.pid
+                        device.pid,
+                        device.profile
                     )
                 }
             }
@@ -1350,25 +1376,6 @@ fn show_virtual_status(vm_name: &str, drive_name: &str) -> Result<()> {
 }
 
 // ============================================================
-// HID keyboard report descriptor
-// ============================================================
-
-// Vendor-defined 8-byte raw input report — matches the Honeywell CM4680SR's
-// raw HID mode where each report carries up to 8 bytes of barcode ASCII data.
-const HID_SCANNER_REPORT_DESC: &[u8] = &[
-    0x06, 0x00, 0xFF, // Usage Page (Vendor-Defined 0xFF00)
-    0x09, 0x01, // Usage (0x01)
-    0xA1, 0x01, // Collection (Application)
-    0x09, 0x01, //   Usage (0x01)
-    0x15, 0x00, //   Logical Minimum (0)
-    0x26, 0xFF, 0x00, //   Logical Maximum (255)
-    0x75, 0x08, //   Report Size (8)
-    0x95, 0x08, //   Report Count (8) — 8 raw bytes per report
-    0x81, 0x02, //   Input (Data, Variable, Absolute)
-    0xC0, // End Collection
-];
-
-// ============================================================
 // USB/IP HID daemon infrastructure
 // ============================================================
 
@@ -1382,6 +1389,7 @@ const USBIP_CMD_SUBMIT: u32 = 0x00000001;
 const USBIP_CMD_UNLINK: u32 = 0x00000002;
 const USBIP_RET_SUBMIT: u32 = 0x00000003;
 const USBIP_RET_UNLINK: u32 = 0x00000004;
+const USBIP_DIR_OUT: u32 = 0;
 
 // Virtual device bus/device numbers
 const HID_BUSNUM: u32 = 1;
@@ -1457,31 +1465,6 @@ fn build_device_descriptor(vid: u16, pid: u16) -> Vec<u8> {
     d
 }
 
-/// Build the full configuration descriptor (config + interface + HID + endpoint = 34 bytes).
-fn build_config_descriptor() -> Vec<u8> {
-    let report_desc_len = HID_SCANNER_REPORT_DESC.len() as u16;
-    let total_len: u16 = 9 + 9 + 9 + 7;
-    let mut d = Vec::new();
-    // Configuration descriptor (9 bytes)
-    d.push(9);
-    d.push(0x02); // CONFIGURATION
-    d.extend_from_slice(&total_len.to_le_bytes());
-    d.extend_from_slice(&[1, 1, 0, 0x80, 50]);
-    // Interface descriptor (9 bytes) — generic HID (no boot subclass/protocol)
-    d.extend_from_slice(&[9, 0x04, 0, 0, 1, 0x03, 0x00, 0x00, 0]);
-    // HID descriptor (9 bytes)
-    d.push(9);
-    d.push(0x21); // HID
-    d.extend_from_slice(&0x0111u16.to_le_bytes()); // bcdHID 1.11
-    d.push(0); // bCountryCode
-    d.push(1); // bNumDescriptors
-    d.push(0x22); // bDescriptorType = Report
-    d.extend_from_slice(&report_desc_len.to_le_bytes());
-    // Endpoint descriptor (7 bytes) — interrupt IN, EP1
-    d.extend_from_slice(&[7, 0x05, 0x81, 0x03, 8, 0, 10]);
-    d
-}
-
 fn build_lang_id_descriptor() -> Vec<u8> {
     vec![4, 0x03, 0x09, 0x04] // English US
 }
@@ -1497,11 +1480,19 @@ fn build_string_descriptor(s: &str) -> Vec<u8> {
 }
 
 /// Handle a USB control request. Returns response bytes for IN requests, empty vec for OUT ACKs.
-fn handle_control_request(setup: &[u8; 8], vid: u16, pid: u16, device_name: &str) -> Vec<u8> {
+/// The device a HID daemon serves.
+struct EmulatedDevice {
+    vid: u16,
+    pid: u16,
+    name: String,
+    profile: HidProfile,
+}
+
+/// Handle a USB control request. Returns response bytes for IN requests, empty vec for OUT ACKs.
+fn handle_control_request(setup: &[u8; 8], data_out: &[u8], dev: &EmulatedDevice) -> Vec<u8> {
     let bm_request_type = setup[0];
     let b_request = setup[1];
     let w_value = u16::from_le_bytes([setup[2], setup[3]]);
-    let _w_index = u16::from_le_bytes([setup[4], setup[5]]);
     let w_length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
 
     let direction_in = (bm_request_type & 0x80) != 0;
@@ -1514,15 +1505,15 @@ fn handle_control_request(setup: &[u8; 8], vid: u16, pid: u16, device_name: &str
                 let desc_type = (w_value >> 8) as u8;
                 let desc_index = (w_value & 0xFF) as u8;
                 let data: Vec<u8> = match desc_type {
-                    0x01 => build_device_descriptor(vid, pid),
-                    0x02 => build_config_descriptor(),
+                    0x01 => build_device_descriptor(dev.vid, dev.pid),
+                    0x02 => dev.profile.config_descriptor(),
                     0x03 => match desc_index {
                         0 => build_lang_id_descriptor(),
                         1 => build_string_descriptor("virsh-usb"),
-                        2 => build_string_descriptor(device_name),
+                        2 => build_string_descriptor(&dev.name),
                         _ => return vec![],
                     },
-                    0x22 => HID_SCANNER_REPORT_DESC.to_vec(),
+                    0x22 => dev.profile.report_descriptor().to_vec(),
                     _ => return vec![],
                 };
                 let len = data.len().min(w_length);
@@ -1530,14 +1521,27 @@ fn handle_control_request(setup: &[u8; 8], vid: u16, pid: u16, device_name: &str
             }
             // GET_CONFIGURATION (bConfigurationValue)
             (0, 0x08) => vec![1u8],
-            // GET_REPORT (HID class)
-            (1, 0x01) => vec![0u8; 8.min(w_length)],
+            // GET_REPORT (HID class): an all-zero report carrying the requested ID
+            (1, 0x01) => {
+                let mut report = vec![0u8; dev.profile.in_report_len().min(w_length)];
+                let report_id = (w_value & 0xFF) as u8;
+                if let Some(first) = report.first_mut()
+                    && report_id != 0
+                {
+                    *first = report_id;
+                }
+                report
+            }
             // GET_IDLE
             (1, 0x02) => vec![0u8; 1.min(w_length)],
             _ => vec![],
         }
     } else {
-        // OUT requests (SET_ADDRESS, SET_CONFIGURATION, SET_IDLE, SET_PROTOCOL, etc.) — ACK
+        // SET_REPORT carries host-to-device data; everything else (SET_ADDRESS,
+        // SET_CONFIGURATION, SET_IDLE, SET_PROTOCOL, ...) is just ACKed.
+        if req_type == 1 && b_request == 0x09 {
+            eprintln!("SET_REPORT: {}", dev.profile.describe_output(data_out));
+        }
         vec![]
     }
 }
@@ -1616,86 +1620,84 @@ fn send_import_reply(stream: &mut TcpStream, vid: u16, pid: u16) -> Result<()> {
     Ok(())
 }
 
-struct PendingEp1In {
-    seqnum: u32,
-    devid: u32,
-    setup: [u8; 8],
-}
-
-fn send_ret_submit(
-    stream: &mut TcpStream,
+/// A parsed 48-byte USB/IP command header.
+struct UsbipHeader {
+    command: u32,
     seqnum: u32,
     devid: u32,
     direction: u32,
     ep: u32,
-    setup: &[u8; 8],
+    /// `transfer_buffer_length` for CMD_SUBMIT, the seqnum to cancel for CMD_UNLINK.
+    arg: u32,
+    setup: [u8; 8],
+}
+
+fn read_usbip_header(stream: &mut TcpStream) -> Option<UsbipHeader> {
+    let mut hdr = [0u8; 48];
+    stream.read_exact(&mut hdr).ok()?;
+    let word = |i: usize| u32::from_be_bytes(hdr[i..i + 4].try_into().unwrap());
+    Some(UsbipHeader {
+        command: word(0),
+        seqnum: word(4),
+        devid: word(8),
+        direction: word(12),
+        ep: word(16),
+        arg: if word(0) == USBIP_CMD_UNLINK {
+            word(20)
+        } else {
+            word(24)
+        },
+        setup: hdr[40..48].try_into().unwrap(),
+    })
+}
+
+/// Reply to a CMD_SUBMIT. `data` is the IN payload (empty for OUT); `actual_length`
+/// is how many bytes were transferred in either direction.
+fn send_ret_submit(
+    stream: &mut TcpStream,
+    req: &UsbipHeader,
     data: &[u8],
+    actual_length: usize,
 ) -> bool {
     let mut ret = Vec::with_capacity(48 + data.len());
     ret.extend_from_slice(&USBIP_RET_SUBMIT.to_be_bytes());
-    ret.extend_from_slice(&seqnum.to_be_bytes());
-    ret.extend_from_slice(&devid.to_be_bytes());
-    ret.extend_from_slice(&direction.to_be_bytes());
-    ret.extend_from_slice(&ep.to_be_bytes());
+    ret.extend_from_slice(&req.seqnum.to_be_bytes());
+    ret.extend_from_slice(&req.devid.to_be_bytes());
+    ret.extend_from_slice(&req.direction.to_be_bytes());
+    ret.extend_from_slice(&req.ep.to_be_bytes());
     ret.extend_from_slice(&0u32.to_be_bytes()); // status
-    ret.extend_from_slice(&(data.len() as u32).to_be_bytes()); // actual_length
+    ret.extend_from_slice(&(actual_length as u32).to_be_bytes());
     ret.extend_from_slice(&0u32.to_be_bytes()); // start_frame
     ret.extend_from_slice(&0u32.to_be_bytes()); // num_packets
     ret.extend_from_slice(&0u32.to_be_bytes()); // error_count
-    ret.extend_from_slice(setup);
+    ret.extend_from_slice(&req.setup);
     ret.extend_from_slice(data);
     stream.write_all(&ret).is_ok()
 }
 
-fn send_ret_unlink(
-    stream: &mut TcpStream,
-    seqnum: u32,
-    devid: u32,
-    direction: u32,
-    ep: u32,
-) -> bool {
+fn send_ret_unlink(stream: &mut TcpStream, req: &UsbipHeader) -> bool {
     let mut ret = [0u8; 48];
     ret[0..4].copy_from_slice(&USBIP_RET_UNLINK.to_be_bytes());
-    ret[4..8].copy_from_slice(&seqnum.to_be_bytes());
-    ret[8..12].copy_from_slice(&devid.to_be_bytes());
-    ret[12..16].copy_from_slice(&direction.to_be_bytes());
-    ret[16..20].copy_from_slice(&ep.to_be_bytes());
-    // status=0, rest zeros
+    ret[4..8].copy_from_slice(&req.seqnum.to_be_bytes());
+    ret[8..12].copy_from_slice(&req.devid.to_be_bytes());
+    ret[12..16].copy_from_slice(&req.direction.to_be_bytes());
+    ret[16..20].copy_from_slice(&req.ep.to_be_bytes());
     stream.write_all(&ret).is_ok()
 }
 
-/// Pack a text string into 8-byte raw ASCII HID reports, zero-padded.
-/// The `\r` appended by `hid_type` is packed inline with the data, matching
-/// how the physical scanner embeds its CR terminator.
-fn text_to_scanner_reports(text: &str) -> Vec<[u8; 8]> {
-    let bytes = text.as_bytes();
-    let mut reports = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let mut report = [0u8; 8];
-        let n = (bytes.len() - i).min(8);
-        report[..n].copy_from_slice(&bytes[i..i + n]);
-        reports.push(report);
-        i += 8;
-    }
-    reports
-}
-
-/// USB/IP transfer loop. Holds interrupt IN (EP1) submissions pending until
-/// scan data arrives — matching how a real HID scanner NAKs idle polls.
+/// USB/IP transfer loop. Holds interrupt IN submissions pending until report
+/// data arrives — matching how a real HID device NAKs idle polls.
 fn handle_usb_transfers(
     stream: &mut TcpStream,
-    vid: u16,
-    pid: u16,
-    device_name: &str,
-    key_queue: Arc<Mutex<VecDeque<[u8; 8]>>>,
+    dev: &EmulatedDevice,
+    report_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
     notify_read_fd: i32,
 ) {
-    let mut pending: Option<PendingEp1In> = None;
+    let mut pending: Option<UsbipHeader> = None;
 
     loop {
-        if let Some(ref pend) = pending {
-            // EP1 IN is parked. Poll for a key-data notification or a CMD_UNLINK.
+        if let Some(pend) = &pending {
+            // Interrupt IN is parked: wait for injected data or a new command.
             let mut pfds = [
                 libc::pollfd {
                     fd: stream.as_raw_fd(),
@@ -1713,133 +1715,82 @@ fn handle_usb_transfers(
             }
 
             if pfds[1].revents & libc::POLLIN != 0 {
-                // Drain the notification pipe, then dequeue one report.
                 let mut drain = [0u8; 64];
                 unsafe { libc::read(notify_read_fd, drain.as_mut_ptr() as _, drain.len()) };
-                if let Some(report) = key_queue.lock().unwrap().pop_front() {
-                    if !send_ret_submit(stream, pend.seqnum, pend.devid, 1, 1, &pend.setup, &report)
-                    {
+                if let Some(report) = report_queue.lock().unwrap().pop_front() {
+                    if !send_ret_submit(stream, pend, &report, report.len()) {
                         break;
                     }
                     pending = None;
                 }
-                // Queue was empty (stale notification) — loop back to poll.
                 continue;
             }
 
-            if pfds[0].revents & libc::POLLIN != 0 {
-                // New command while EP1 IN is pending (typically CMD_UNLINK).
-                let mut hdr = [0u8; 48];
-                if stream.read_exact(&mut hdr).is_err() {
+            if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                continue;
+            }
+        }
+
+        let Some(req) = read_usbip_header(stream) else {
+            break;
+        };
+        match req.command {
+            USBIP_CMD_UNLINK => {
+                if pending.as_ref().is_some_and(|p| p.seqnum == req.arg) {
+                    pending = None;
+                }
+                if !send_ret_unlink(stream, &req) {
                     break;
                 }
-                let command = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
-                let seqnum = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
-                let devid = u32::from_be_bytes(hdr[8..12].try_into().unwrap());
-                let direction = u32::from_be_bytes(hdr[12..16].try_into().unwrap());
-                let ep = u32::from_be_bytes(hdr[16..20].try_into().unwrap());
-                let buf_len = u32::from_be_bytes(hdr[24..28].try_into().unwrap());
-                let setup: [u8; 8] = hdr[40..48].try_into().unwrap();
-
-                match command {
-                    USBIP_CMD_UNLINK => {
-                        // hdr[20..24] is cmd_unlink.seqnum — the CMD_SUBMIT seqnum to cancel.
-                        let unlink_seqnum = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
-                        if unlink_seqnum == pend.seqnum {
-                            pending = None;
-                        }
-                        if !send_ret_unlink(stream, seqnum, devid, direction, ep) {
-                            break;
-                        }
+            }
+            USBIP_CMD_SUBMIT => {
+                let mut out = Vec::new();
+                if req.direction == USBIP_DIR_OUT && req.arg > 0 {
+                    out.resize(req.arg as usize, 0);
+                    if stream.read_exact(&mut out).is_err() {
+                        break;
                     }
-                    USBIP_CMD_SUBMIT => {
-                        if direction == 0 && buf_len > 0 {
-                            let mut buf = vec![0u8; buf_len as usize];
-                            if stream.read_exact(&mut buf).is_err() {
-                                break;
-                            }
-                        }
-                        if ep == 0 {
-                            let resp = handle_control_request(&setup, vid, pid, device_name);
-                            if !send_ret_submit(stream, seqnum, devid, direction, ep, &setup, &resp)
-                            {
-                                break;
-                            }
-                        }
-                        // Ignore unexpected extra EP1 IN CMDs while one is already pending.
-                    }
-                    _ => break,
                 }
-            }
-        } else {
-            // No pending EP1 IN — blocking read for the next command.
-            let mut hdr = [0u8; 48];
-            if stream.read_exact(&mut hdr).is_err() {
-                break;
-            }
-            let command = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
-            let seqnum = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
-            let devid = u32::from_be_bytes(hdr[8..12].try_into().unwrap());
-            let direction = u32::from_be_bytes(hdr[12..16].try_into().unwrap());
-            let ep = u32::from_be_bytes(hdr[16..20].try_into().unwrap());
-            let buf_len = u32::from_be_bytes(hdr[24..28].try_into().unwrap());
-            let setup: [u8; 8] = hdr[40..48].try_into().unwrap();
-
-            match command {
-                USBIP_CMD_SUBMIT => {
-                    if direction == 0 && buf_len > 0 {
-                        let mut buf = vec![0u8; buf_len as usize];
-                        if stream.read_exact(&mut buf).is_err() {
-                            break;
-                        }
-                    }
-                    let response: Vec<u8> = if ep == 0 {
-                        handle_control_request(&setup, vid, pid, device_name)
-                    } else if ep == 1 && direction == 1 {
-                        // Interrupt IN: serve immediately if data is queued, else park.
-                        match key_queue.lock().unwrap().pop_front() {
-                            Some(report) => report.to_vec(),
-                            None => {
-                                pending = Some(PendingEp1In {
-                                    seqnum,
-                                    devid,
-                                    setup,
-                                });
-                                continue;
-                            }
-                        }
+                let ok = if req.ep == 0 {
+                    let resp = handle_control_request(&req.setup, &out, dev);
+                    let actual = if req.direction == USBIP_DIR_OUT {
+                        out.len()
                     } else {
-                        vec![]
+                        resp.len()
                     };
-                    if !send_ret_submit(stream, seqnum, devid, direction, ep, &setup, &response) {
-                        break;
+                    send_ret_submit(stream, &req, &resp, actual)
+                } else if req.direction == USBIP_DIR_OUT {
+                    eprintln!("output: {}", dev.profile.describe_output(&out));
+                    send_ret_submit(stream, &req, &[], out.len())
+                } else if pending.is_some() {
+                    // Only one interrupt IN is parked at a time; extras wait for an unlink.
+                    true
+                } else {
+                    let report = report_queue.lock().unwrap().pop_front();
+                    match report {
+                        Some(report) => send_ret_submit(stream, &req, &report, report.len()),
+                        None => {
+                            pending = Some(req);
+                            true
+                        }
                     }
+                };
+                if !ok {
+                    break;
                 }
-                USBIP_CMD_UNLINK => {
-                    if !send_ret_unlink(stream, seqnum, devid, direction, ep) {
-                        break;
-                    }
-                }
-                _ => break,
             }
+            _ => break,
         }
     }
 }
 
 /// Main entry point for the USB/IP HID daemon process.
 fn run_hid_daemon(
-    name: &str,
-    vid_str: &str,
-    pid_str: &str,
+    dev: EmulatedDevice,
     sock_path: &str,
     pid_file_path: &str,
     port_file_path: &str,
 ) -> Result<()> {
-    let vid = u16::from_str_radix(vid_str.to_lowercase().trim_start_matches("0x"), 16)
-        .context("Invalid VID")?;
-    let pid_val = u16::from_str_radix(pid_str.to_lowercase().trim_start_matches("0x"), 16)
-        .context("Invalid PID")?;
-
     // Bind TCP listener on a random port
     let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = tcp_listener.local_addr()?.port();
@@ -1848,15 +1799,15 @@ fn run_hid_daemon(
     fs::write(pid_file_path, format!("{}", std::process::id()))?;
     fs::write(port_file_path, format!("{}", port))?;
 
-    // Unix socket for key injection IPC
+    // Unix socket for report injection IPC
     let sock_path_buf = PathBuf::from(sock_path);
     if sock_path_buf.exists() {
         let _ = fs::remove_file(&sock_path_buf);
     }
     let unix_listener = UnixListener::bind(&sock_path_buf)?;
 
-    // Shared key report queue + pipe pair for waking the transfer loop.
-    let key_queue: Arc<Mutex<VecDeque<[u8; 8]>>> = Arc::new(Mutex::new(VecDeque::new()));
+    // Shared report queue + pipe pair for waking the transfer loop.
+    let report_queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
 
     let mut pipe_fds = [0i32; 2];
     if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -1864,33 +1815,34 @@ fn run_hid_daemon(
     }
     let (notify_read_fd, notify_write_fd) = (pipe_fds[0], pipe_fds[1]);
 
-    // Thread: handle Unix socket connections (key/scan data injection).
-    let key_queue_ipc = Arc::clone(&key_queue);
+    // Thread: accept encoded reports, back to back, over the Unix socket.
+    let report_len = dev.profile.in_report_len();
+    let queue_ipc = Arc::clone(&report_queue);
     std::thread::spawn(move || {
         for mut stream in unix_listener.incoming().flatten() {
-            let kq = Arc::clone(&key_queue_ipc);
+            let queue = Arc::clone(&queue_ipc);
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
                 let _ = stream.read_to_end(&mut buf);
-                if let Ok(text) = std::str::from_utf8(&buf) {
-                    let reports = text_to_scanner_reports(text);
-                    if reports.is_empty() {
-                        return;
-                    }
-                    let mut queue = kq.lock().unwrap();
-                    for report in reports {
-                        queue.push_back(report);
-                    }
-                    drop(queue);
-                    // Wake the transfer loop.
-                    unsafe { libc::write(notify_write_fd, [1u8].as_ptr() as _, 1) };
+                if buf.is_empty() || buf.len() % report_len != 0 {
+                    eprintln!(
+                        "ignoring {} injected byte(s): not a multiple of the {}-byte report",
+                        buf.len(),
+                        report_len
+                    );
+                    return;
                 }
+                queue
+                    .lock()
+                    .unwrap()
+                    .extend(buf.chunks(report_len).map(<[u8]>::to_vec));
+                // Wake the transfer loop.
+                unsafe { libc::write(notify_write_fd, [1u8].as_ptr() as _, 1) };
             });
         }
     });
 
     // Main loop: handle TCP connections sequentially
-    let name = name.to_string();
     for stream in tcp_listener.incoming() {
         let Ok(mut stream) = stream else { continue };
 
@@ -1903,7 +1855,7 @@ fn run_hid_daemon(
 
         match code {
             OP_REQ_DEVLIST => {
-                let _ = send_devlist_reply(&mut stream, vid, pid_val);
+                let _ = send_devlist_reply(&mut stream, dev.vid, dev.pid);
             }
             OP_REQ_IMPORT => {
                 // Read 32-byte busid
@@ -1916,9 +1868,13 @@ fn run_hid_daemon(
                     .trim_end_matches('\0');
 
                 if busid == HID_BUSID {
-                    if send_import_reply(&mut stream, vid, pid_val).is_ok() {
-                        let kq = Arc::clone(&key_queue);
-                        handle_usb_transfers(&mut stream, vid, pid_val, &name, kq, notify_read_fd);
+                    if send_import_reply(&mut stream, dev.vid, dev.pid).is_ok() {
+                        handle_usb_transfers(
+                            &mut stream,
+                            &dev,
+                            Arc::clone(&report_queue),
+                            notify_read_fd,
+                        );
                     }
                 } else {
                     // Reject with error status
@@ -2028,7 +1984,17 @@ fn is_hid_device_attached(vm_name: &str, device: &HidDevice) -> Result<bool> {
     is_device_attached(vm_name, &vid, &pid)
 }
 
-fn create_hid_device(name: &str, vid: &str, pid: &str) -> Result<()> {
+fn create_hid_device(
+    name: &str,
+    profile: HidProfile,
+    vid: Option<&str>,
+    pid: Option<&str>,
+) -> Result<()> {
+    let defaults = profile.default_ids();
+    let (Some(vid), Some(pid)) = (vid.or(defaults.map(|d| d.0)), pid.or(defaults.map(|d| d.1)))
+    else {
+        return Err(anyhow!("--vid and --pid are required for a raw HID device"));
+    };
     if name.is_empty() {
         return Err(anyhow!("Device name cannot be empty"));
     }
@@ -2054,12 +2020,14 @@ fn create_hid_device(name: &str, vid: &str, pid: &str) -> Result<()> {
         name: name.to_string(),
         vid: vid.to_string(),
         pid: pid.to_string(),
+        profile,
     });
     save_hid_devices(&devices)?;
 
     println!(
-        "{} Created HID device {} ({}:{})",
+        "{} Created {} HID device {} ({}:{})",
         style("✓").green().bold(),
+        profile.name(),
         style(name).cyan(),
         vid,
         pid
@@ -2107,6 +2075,7 @@ fn list_hid_devices() -> Result<()> {
     if devices.is_empty() {
         println!("No HID devices found. Create one with:");
         println!("  virsh-usb hid create <name> --vid <vid> --pid <pid>");
+        println!("  virsh-usb hid create <name> --profile hid-pos");
         return Ok(());
     }
 
@@ -2143,10 +2112,11 @@ fn list_hid_devices() -> Result<()> {
         };
 
         println!(
-            "  {:<20} {}:{:<12} {}  {}",
+            "  {:<20} {}:{:<6} {:<8} {}  {}",
             style(&device.name).cyan(),
             device.vid,
             device.pid,
+            device.profile,
             daemon_status,
             status,
         );
@@ -2203,6 +2173,8 @@ fn attach_hid_device(vm_name: &str, device_name: &str) -> Result<()> {
                 &device.vid,
                 "--pid",
                 &device.pid,
+                "--profile",
+                device.profile.name(),
                 "--socket-path",
                 sock_file.to_str().unwrap(),
                 "--pid-file",
@@ -2421,40 +2393,58 @@ fn show_hid_status(vm_name: &str, device_name: &str) -> Result<()> {
 }
 
 // ============================================================
-// HID typing
+// HID input injection
 // ============================================================
 
-fn hid_type(vm_name: &str, device_name: &str, text: &str, no_enter: bool) -> Result<()> {
+/// Look up an HID device that is attached to a running VM.
+fn attached_hid_device(vm_name: &str, device_name: &str) -> Result<HidDevice> {
     if !check_vm_running(vm_name)? {
         return Err(anyhow!("VM '{}' is not running", vm_name));
     }
 
-    let devices = load_hid_devices()?;
-    let device = devices
-        .iter()
+    let device = load_hid_devices()?
+        .into_iter()
         .find(|d| d.name == device_name)
         .ok_or_else(|| anyhow!("No HID device named '{}'", device_name))?;
 
-    if !is_hid_device_attached(vm_name, device)? {
+    if !is_hid_device_attached(vm_name, &device)? {
         return Err(anyhow!(
             "HID device '{}' is not attached to VM '{}'. Attach it first.",
             device_name,
             vm_name
         ));
     }
+    Ok(device)
+}
 
+/// Hand encoded input reports to the device's daemon.
+fn inject_reports(device_name: &str, reports: &[Vec<u8>]) -> Result<()> {
     let sock_file = hid_sock_file(device_name)?;
     let mut stream =
         UnixStream::connect(&sock_file).context("Failed to connect to HID daemon socket")?;
+    stream
+        .write_all(&reports.concat())
+        .context("Failed to send reports to HID daemon")
+}
+
+fn hid_type(vm_name: &str, device_name: &str, text: &str, no_enter: bool) -> Result<()> {
+    let device = attached_hid_device(vm_name, device_name)?;
+    if device.profile != HidProfile::Raw {
+        return Err(anyhow!(
+            "HID device '{}' is a {} device; use `virsh-usb hid scan` instead",
+            device_name,
+            device.profile
+        ));
+    }
 
     let mut payload = text.to_string();
     if !no_enter {
         payload.push('\r');
     }
-
-    stream
-        .write_all(payload.as_bytes())
-        .context("Failed to send text to HID daemon")?;
+    inject_reports(
+        device_name,
+        &hid_profile::encode_raw_reports(payload.as_bytes()),
+    )?;
 
     println!(
         "{} Typed {} character(s) via {} to {}",
@@ -2465,6 +2455,68 @@ fn hid_type(vm_name: &str, device_name: &str, text: &str, no_enter: bool) -> Res
     );
 
     Ok(())
+}
+
+fn hid_scan(vm_name: &str, device_name: &str, data: &str, aim: &str) -> Result<()> {
+    if data.is_empty() {
+        return Err(anyhow!("Scan data cannot be empty"));
+    }
+    let aim = hid_profile::parse_aim_id(aim)?;
+    let device = attached_hid_device(vm_name, device_name)?;
+
+    let reports = device.profile.encode(data.as_bytes(), &aim);
+    if device.profile == HidProfile::HidPos && reports.len() > 1 {
+        eprintln!(
+            "{} {} bytes span {} reports; readers that expect a single report (like VxMark) will see only the first",
+            style("⚠").yellow(),
+            data.len(),
+            reports.len()
+        );
+    }
+    inject_reports(device_name, &reports)?;
+
+    println!(
+        "{} Scanned {} byte(s) via {} to {}",
+        style("✓").green().bold(),
+        data.len(),
+        style(device_name).cyan(),
+        style(vm_name).yellow()
+    );
+
+    Ok(())
+}
+
+/// Resolve the VM and HID device for `hid type`/`hid scan`, prompting for whichever is missing.
+fn resolve_hid_target(vm: Option<&str>, device: Option<&str>) -> Result<(String, String)> {
+    let vm_name = match vm {
+        Some(v) => v.to_string(),
+        None => {
+            let selected = select_vm()?;
+            let _ = save_last_vm(&selected);
+            selected
+        }
+    };
+    let device_name = match device {
+        Some(d) => d.to_string(),
+        None => {
+            let devices = load_hid_devices()?;
+            if devices.is_empty() {
+                return Err(anyhow!(
+                    "No HID devices found. Create one with: virsh-usb hid create <name> --vid <vid> --pid <pid>"
+                ));
+            }
+            let display: Vec<String> = devices
+                .iter()
+                .map(|d| format!("{} ({}:{}, {})", d.name, d.vid, d.pid, d.profile))
+                .collect();
+            let selection = Select::new("Select a HID device:", display.clone())
+                .prompt()
+                .context("Failed to select HID device")?;
+            let idx = display.iter().position(|s| s == &selection).unwrap();
+            devices[idx].name.clone()
+        }
+    };
+    Ok((vm_name, device_name))
 }
 
 // ============================================================
@@ -2600,7 +2652,7 @@ enum DeviceKind {
 /// and the storage/HID `delete` names complete against live values.
 ///
 /// `--device` on the top-level commands accepts anything (a host vid:pid or a
-/// virtual device name); under `hid type` only HID device names make sense.
+/// virtual device name); under `hid type`/`hid scan` only HID device names make sense.
 /// For `attach`/`detach` the candidates depend on what is attached to the VM,
 /// so `__virsh_usb_vm_arg` forwards a `--vm` already on the command line.
 const FISH_DYNAMIC_COMPLETIONS: &str = r#"
@@ -2628,6 +2680,7 @@ complete -c virsh-usb -n "not __fish_seen_subcommand_from attach detach storage 
 complete -c virsh-usb -n "__fish_seen_subcommand_from storage; and __fish_seen_subcommand_from delete" -x -a "(virsh-usb complete-devices --kind storage 2>/dev/null)"
 complete -c virsh-usb -n "__fish_seen_subcommand_from hid; and __fish_seen_subcommand_from delete" -x -a "(virsh-usb complete-devices --kind hid 2>/dev/null)"
 complete -c virsh-usb -n "__fish_seen_subcommand_from hid; and __fish_seen_subcommand_from type" -l device -x -a "(virsh-usb complete-devices --kind hid 2>/dev/null)"
+complete -c virsh-usb -n "__fish_seen_subcommand_from hid; and __fish_seen_subcommand_from scan" -l device -x -a "(virsh-usb complete-devices --kind hid 2>/dev/null)"
 "#;
 
 /// Write a completion script for `shell` to stdout.
@@ -2748,7 +2801,7 @@ fn complete_devices(
             let attached = state.as_ref().map(|s| s.has_hid(&d));
             candidates.push((
                 d.name.clone(),
-                format!("virtual HID ({}:{})", d.vid, d.pid),
+                format!("virtual HID {} ({}:{})", d.profile, d.vid, d.pid),
                 attached,
             ));
         }
@@ -2794,12 +2847,22 @@ fn main() -> Result<()> {
         name,
         vid,
         pid,
+        profile,
         socket_path,
         pid_file,
         port_file,
     } = &cli.command
     {
-        return run_hid_daemon(name, vid, pid, socket_path, pid_file, port_file);
+        let parse_id = |s: &str, what: &str| {
+            u16::from_str_radix(&normalize_hex_id(s), 16).with_context(|| format!("Invalid {what}"))
+        };
+        let dev = EmulatedDevice {
+            vid: parse_id(vid, "VID")?,
+            pid: parse_id(pid, "PID")?,
+            name: name.clone(),
+            profile: *profile,
+        };
+        return run_hid_daemon(dev, socket_path, pid_file, port_file);
     }
 
     // Handle storage subcommands — no VM needed
@@ -2814,7 +2877,12 @@ fn main() -> Result<()> {
     // Handle HID subcommands
     if let Commands::Hid { action } = &cli.command {
         return match action {
-            HidCommands::Create { name, vid, pid } => create_hid_device(name, vid, pid),
+            HidCommands::Create {
+                name,
+                profile,
+                vid,
+                pid,
+            } => create_hid_device(name, *profile, vid.as_deref(), pid.as_deref()),
             HidCommands::List => list_hid_devices(),
             HidCommands::Delete { name } => delete_hid_device(name),
             HidCommands::Type {
@@ -2823,35 +2891,17 @@ fn main() -> Result<()> {
                 device,
                 no_enter,
             } => {
-                let vm_name = match vm {
-                    Some(v) => v.clone(),
-                    None => {
-                        let selected = select_vm()?;
-                        let _ = save_last_vm(&selected);
-                        selected
-                    }
-                };
-                let device_name = match device {
-                    Some(d) => d.clone(),
-                    None => {
-                        let devices = load_hid_devices()?;
-                        if devices.is_empty() {
-                            return Err(anyhow!(
-                                "No HID devices found. Create one with: virsh-usb hid create <name> --vid <vid> --pid <pid>"
-                            ));
-                        }
-                        let display: Vec<String> = devices
-                            .iter()
-                            .map(|d| format!("{} ({}:{})", d.name, d.vid, d.pid))
-                            .collect();
-                        let selection = Select::new("Select a HID device:", display.clone())
-                            .prompt()
-                            .context("Failed to select HID device")?;
-                        let idx = display.iter().position(|s| s == &selection).unwrap();
-                        devices[idx].name.clone()
-                    }
-                };
+                let (vm_name, device_name) = resolve_hid_target(vm.as_deref(), device.as_deref())?;
                 hid_type(&vm_name, &device_name, text, *no_enter)
+            }
+            HidCommands::Scan {
+                data,
+                vm,
+                device,
+                aim,
+            } => {
+                let (vm_name, device_name) = resolve_hid_target(vm.as_deref(), device.as_deref())?;
+                hid_scan(&vm_name, &device_name, data, aim)
             }
         };
     }
@@ -2957,13 +3007,19 @@ fn main() -> Result<()> {
                 if name != raw {
                     println!("Note: name sanitized to '{}'", style(&name).cyan());
                 }
+                let profile = Select::new("Profile:", vec![HidProfile::Raw, HidProfile::HidPos])
+                    .prompt()
+                    .context("Failed to get profile")?;
+                let (default_vid, default_pid) = profile.default_ids().unwrap_or_default();
                 let vid = inquire::Text::new("Vendor ID (e.g. 0x0c2e):")
+                    .with_default(default_vid)
                     .prompt()
                     .context("Failed to get vendor ID")?;
                 let pid = inquire::Text::new("Product ID (e.g. 0x0b61):")
+                    .with_default(default_pid)
                     .prompt()
                     .context("Failed to get product ID")?;
-                create_hid_device(&name, &vid, &pid)?;
+                create_hid_device(&name, profile, Some(&vid), Some(&pid))?;
                 SelectedDevice::Hid { name }
             }
         }
@@ -3007,4 +3063,30 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hid_device_stored_without_profile_loads_as_raw() {
+        let devices: Vec<HidDevice> =
+            serde_json::from_str(r#"[{"name":"old","vid":"0c2e","pid":"0b61"}]"#).unwrap();
+        assert_eq!(devices[0].profile, HidProfile::Raw);
+    }
+
+    #[test]
+    fn hid_device_profile_round_trips() {
+        let device = HidDevice {
+            name: "pos".into(),
+            vid: "0c2e".into(),
+            pid: "10d3".into(),
+            profile: HidProfile::HidPos,
+        };
+        let json = serde_json::to_string(&device).unwrap();
+        assert!(json.contains(r#""profile":"hid-pos""#));
+        let back: HidDevice = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.profile, HidProfile::HidPos);
+    }
 }

@@ -112,36 +112,45 @@ virsh-usb --vm myvm --device MyDrive attach
 virsh-usb --vm myvm --device MyDrive detach
 ```
 
-### Virtual USB HID Keyboards
+### Virtual USB HID Devices
 
-Virtual HID devices appear to the guest as a USB keyboard with your chosen VID/PID. Useful for presenting as a specific scanner, card reader, or input device.
+Virtual HID devices are emulated in userspace and appear to the guest as real USB HID devices with your chosen VID/PID. Each device has a profile that decides what it presents:
+
+- `raw` (default): a vendor-defined HID device (usage page 0xFF00) with one 8-byte input report. Text sent to it arrives on the guest's hidraw node as zero-padded 8-byte chunks. It is not a keyboard, so nothing is typed into the guest's focused window.
+- `hid-pos`: a HID POS barcode scanner (usage page 0x8C) laid out like a Honeywell CM4680SR, defaulting to its VID/PID `0c2e:10d3`. Each scan is a 64-byte input report: report ID `0x02`, payload length, a 3-byte AIM symbology ID, up to 56 payload bytes, Honeywell's code ID and modifier, and a "more reports follow" flag. Longer payloads are split across reports. Writes from the guest (configuration commands sent via SET_REPORT or the interrupt OUT endpoint) are accepted and logged.
 
 ```bash
-# Create a virtual HID device
-virsh-usb hid create MyScanner --vid 0x0c2e --pid 0x0b61
+# Create a raw device
+virsh-usb hid create MyDevice --vid 0x1234 --pid 0x5678
+
+# Create a barcode scanner (VID/PID default to 0c2e:10d3)
+virsh-usb hid create Scanner --profile hid-pos
 
 # List all virtual HID devices
 virsh-usb hid list
 
 # Delete a virtual HID device
-virsh-usb hid delete MyScanner
+virsh-usb hid delete MyDevice
 
-# Type text into the VM (appends Enter by default)
+# Send text to a raw device (appends a carriage return by default)
 virsh-usb hid type "Hello, world!"
-
-# Type text without Enter
 virsh-usb hid type "scan data" --no-enter
 
-# Specify VM and device explicitly
-virsh-usb hid type "Hello" --vm myvm --device MyScanner
+# Send a barcode scan to a hid-pos device (AIM ID defaults to ]Q1, QR Code)
+virsh-usb hid scan '{"bId":"1_en","pId":"xkd0mbksmae2"}' --vm myvm --device Scanner
+virsh-usb hid scan 012345678905 --aim ']E0' --device Scanner
 ```
 
 Attach and detach HID devices using the standard commands:
 
 ```bash
-virsh-usb --vm myvm --device MyScanner attach
-virsh-usb --vm myvm --device MyScanner detach
+virsh-usb --vm myvm --device Scanner attach
+virsh-usb --vm myvm --device Scanner detach
 ```
+
+Readers in the guest still need access to the hidraw node. For VxMark, install the udev rules from `apps/mark/backend/scripts/setup_udev_rules.sh` in the guest and make sure the reading user is in `plugdev`.
+
+The daemon log, including any writes from the guest, is at `/tmp/virsh-usb-hid-<name>.log`.
 
 ### Interactive Mode
 
