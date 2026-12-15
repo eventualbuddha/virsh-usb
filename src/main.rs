@@ -1559,7 +1559,7 @@ fn clear_ep_halt(bus: &str, dev: &str, endpoint: u32) {
     unsafe {
         libc::ioctl(
             file.as_raw_fd(),
-            USBDEVFS_CLEAR_HALT,
+            USBDEVFS_CLEAR_HALT as _,
             &endpoint as *const u32,
         );
     }
