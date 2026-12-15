@@ -6,8 +6,8 @@ A command-line tool for managing USB device attachment to virsh (libvirt/KVM) VM
 
 - Attach and detach physical USB devices to/from running VMs
 - Create and manage named virtual USB flash drives (qcow2-backed)
-- Create and manage virtual USB HID keyboards with configurable VID/PID
-- Type text into VMs via virtual HID keyboard
+- Create and manage virtual USB HID devices with configurable VID/PID: a raw vendor-defined device, or a HID POS barcode scanner
+- Send text or barcode scans into VMs through those devices
 - Interactive selection of VMs and devices — physical, storage, and HID in one list
 - Search physical devices by name or vendor:product ID
 - Shows device attachment status
@@ -70,6 +70,8 @@ echo vhci-hcd | sudo tee /etc/modules-load.d/virsh-usb.conf
 ```
 
 Log out and back in for group changes to take effect.
+
+On NixOS, import this flake's `nixosModules.default` instead. It loads `vhci-hcd` at boot and gives the `libvirtd` group (`programs.virsh-usb.virtualDevices.group`) write access to the vhci_hcd attach and detach files.
 
 ## Usage
 
@@ -164,8 +166,8 @@ When you run commands without device flags, the tool prompts you interactively:
 [USB]     046d:c52b - Logitech USB Receiver (Bus 001 Device 003) [attached]
 [STORAGE] MyDrive (8G)
 [STORAGE] BackupDrive (16G) [attached]
-[HID]     MyScanner (0c2e:0b61)
-[HID]     MyReader (08fc:0012) [attached]
+[HID]     Scanner (0c2e:10d3, hid-pos)
+[HID]     MyDevice (1234:5678, raw) [attached]
 + Create new storage drive...
 + Create new HID device...
 ```
@@ -187,11 +189,11 @@ Creates qcow2 disk images via `virsh vol-create-as` and attaches them as USB mas
 
 Uses the USB/IP protocol and the `vhci-hcd` kernel module:
 
-1. A daemon process implements a USB/IP server that emulates a HID keyboard with the configured VID/PID
+1. A daemon process implements a USB/IP server that emulates the device's profile (descriptors, report format, host writes) with the configured VID/PID
 2. The main process performs the USB/IP IMPORT handshake, then passes the socket to `vhci_hcd` via sysfs
 3. The device appears on the host USB bus (visible in sysfs and `lsusb`) with the correct VID/PID
 4. `virsh attach-device` passes it through to the guest VM
-5. `virsh-usb hid type` sends text to the daemon via a Unix socket, which injects HID key reports
+5. `virsh-usb hid type` and `hid scan` encode the input as the profile's reports and send them to the daemon over a Unix socket; the daemon answers the guest's interrupt IN polls with them
 
 Daemon state files are stored in `~/.local/share/virsh-usb/`.
 
@@ -215,7 +217,7 @@ The tool stores data in:
 
 - `~/.config/virsh-usb/last_vm` — last selected VM
 - `~/.local/share/virsh-usb/drives.json` — virtual drive metadata
-- `~/.local/share/virsh-usb/hids.json` — virtual HID device metadata
+- `~/.local/share/virsh-usb/hid-devices.json` — virtual HID device metadata (devices stored without a `profile` are `raw`)
 - `~/.local/share/virsh-usb/hid-<name>.*` — daemon state files (pid, port, socket, vhci port)
 
 Virtual drive images are stored in libvirt's default storage pool, typically `/var/lib/libvirt/images/`.
@@ -245,7 +247,7 @@ sudo modprobe vhci-hcd
 To load it automatically at boot, see the installation instructions above.
 
 ### HID device: "Failed to write to vhci_hcd attach"
-Your user needs write access to the vhci_hcd sysfs files. Install the udev rule and add yourself to the `plugdev` group as described in the Permissions section, then reload the module:
+Your user needs write access to the vhci_hcd sysfs files. Set that up as described in the Permissions section, then reload the module:
 ```bash
 sudo modprobe -r vhci-hcd && sudo modprobe vhci-hcd
 ```

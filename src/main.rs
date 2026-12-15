@@ -1955,9 +1955,7 @@ fn attach_vhci(vhci_dir: &Path, rhport: u32, sockfd: i32) -> Result<()> {
         format!(
             "Failed to write to vhci_hcd attach ({})\n  \
              Permissions: {}\n  \
-             Make sure your user is in the 'plugdev' group and the udev rule is installed:\n  \
-             sudo usermod -aG plugdev $USER\n  \
-             echo 'SUBSYSTEM==\"platform\", DRIVER==\"vhci_hcd\", RUN+=\"/bin/sh -c \\'chown root:plugdev /sys%p/attach /sys%p/detach && chmod 0660 /sys%p/attach /sys%p/detach\\'\"' | sudo tee /etc/udev/rules.d/99-virsh-usb.rules",
+             Your user needs write access to the vhci_hcd attach and detach files; see Permissions in the README.",
             attach_path.display(), perms
         )
     })?;

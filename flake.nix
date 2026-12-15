@@ -21,6 +21,9 @@
       # Installs the binary via home-manager. See nix/home-manager.nix.
       homeModules.default = ./nix/home-manager.nix;
 
+      # Host setup for virtual HID devices. See nix/nixos.nix.
+      nixosModules.default = ./nix/nixos.nix;
+
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           packages = [
