@@ -703,21 +703,32 @@ fn get_vol_path(name: &str) -> Result<String> {
     Ok(output.trim().to_string())
 }
 
+/// Per-session directory for daemon state; short enough for a Unix socket path.
+fn get_runtime_dir() -> Result<PathBuf> {
+    let proj_dirs = ProjectDirs::from("", "", "virsh-usb")
+        .ok_or_else(|| anyhow!("Could not determine runtime directory"))?;
+    let Some(runtime_dir) = proj_dirs.runtime_dir() else {
+        return get_data_dir();
+    };
+    fs::create_dir_all(runtime_dir)?;
+    Ok(runtime_dir.to_path_buf())
+}
+
 // HID daemon state file helpers
 fn hid_pid_file(name: &str) -> Result<PathBuf> {
-    Ok(get_data_dir()?.join(format!("hid-{}.pid", name)))
+    Ok(get_runtime_dir()?.join(format!("hid-{}.pid", name)))
 }
 
 fn hid_port_file(name: &str) -> Result<PathBuf> {
-    Ok(get_data_dir()?.join(format!("hid-{}.port", name)))
+    Ok(get_runtime_dir()?.join(format!("hid-{}.port", name)))
 }
 
 fn hid_sock_file(name: &str) -> Result<PathBuf> {
-    Ok(get_data_dir()?.join(format!("hid-{}.sock", name)))
+    Ok(get_runtime_dir()?.join(format!("hid-{}.sock", name)))
 }
 
 fn hid_vhci_port_file(name: &str) -> Result<PathBuf> {
-    Ok(get_data_dir()?.join(format!("hid-{}.vhci-port", name)))
+    Ok(get_runtime_dir()?.join(format!("hid-{}.vhci-port", name)))
 }
 
 // ============================================================
@@ -1795,16 +1806,17 @@ fn run_hid_daemon(
     let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = tcp_listener.local_addr()?.port();
 
-    // Write state files (parent is polling for port_file to know we're ready)
-    fs::write(pid_file_path, format!("{}", std::process::id()))?;
-    fs::write(port_file_path, format!("{}", port))?;
-
     // Unix socket for report injection IPC
     let sock_path_buf = PathBuf::from(sock_path);
     if sock_path_buf.exists() {
         let _ = fs::remove_file(&sock_path_buf);
     }
-    let unix_listener = UnixListener::bind(&sock_path_buf)?;
+    let unix_listener = UnixListener::bind(&sock_path_buf)
+        .with_context(|| format!("Failed to bind {}", sock_path_buf.display()))?;
+
+    // The parent polls for the port file to know both listeners are ready.
+    fs::write(pid_file_path, format!("{}", std::process::id()))?;
+    fs::write(port_file_path, format!("{}", port))?;
 
     // Shared report queue + pipe pair for waking the transfer loop.
     let report_queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -2198,8 +2210,11 @@ fn attach_hid_device(vm_name: &str, device_name: &str) -> Result<()> {
                 .unwrap_or(false)
         });
         if !started {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
             return Err(anyhow!(
-                "HID daemon failed to start (port file not created within 5 seconds)"
+                "HID daemon failed to start within 5 seconds\n  {}: {}",
+                log_path,
+                log.trim()
             ));
         }
     }
